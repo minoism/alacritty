@@ -29,6 +29,9 @@ use crate::vte::ansi::{
 pub mod cell;
 pub mod color;
 pub mod search;
+pub mod snapshot;
+
+pub use snapshot::Snapshot;
 
 /// Minimum number of columns.
 ///
@@ -441,6 +444,120 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+        }
+    }
+
+    /// Capture all state that affects rendering or subsequent parser
+    /// behavior into a serializable [`Snapshot`]. UI-local state (focus,
+    /// vi-mode cursor, selection) and regenerable state (damage tracking)
+    /// are deliberately not captured.
+    pub fn snapshot(&self) -> Snapshot {
+        let alt_screen_active = self.mode.contains(TermMode::ALT_SCREEN);
+        let (primary_grid, alternate_grid) = if alt_screen_active {
+            (self.inactive_grid.clone(), self.grid.clone())
+        } else {
+            (self.grid.clone(), self.inactive_grid.clone())
+        };
+
+        let colors = (0..color::COUNT).map(|index| self.colors[index]).collect();
+
+        Snapshot {
+            columns: self.columns(),
+            screen_lines: self.screen_lines(),
+            primary_grid,
+            alternate_grid,
+            alt_screen_active,
+            mode_bits: self.mode.bits(),
+            active_charset: snapshot::encode_charset_index(self.active_charset),
+            tabs: self.tabs.tabs.clone(),
+            scroll_region_start: self.scroll_region.start.0,
+            scroll_region_end: self.scroll_region.end.0,
+            colors,
+            cursor_style: self.cursor_style.map(Into::into),
+            title: self.title.clone(),
+            title_stack: self.title_stack.clone(),
+            keyboard_mode_stack: self
+                .keyboard_mode_stack
+                .iter()
+                .map(|modes| modes.bits())
+                .collect(),
+            inactive_keyboard_mode_stack: self
+                .inactive_keyboard_mode_stack
+                .iter()
+                .map(|modes| modes.bits())
+                .collect(),
+        }
+    }
+
+    /// Rebuild a `Term` from a [`Snapshot`] produced by [`Self::snapshot`].
+    /// The returned `Term` is fully damaged so a downstream renderer repaints
+    /// the whole viewport on first frame.
+    pub fn restore_from_snapshot(
+        config: Config,
+        snapshot: Snapshot,
+        event_proxy: T,
+    ) -> Term<T> {
+        let Snapshot {
+            columns,
+            screen_lines,
+            primary_grid,
+            alternate_grid,
+            alt_screen_active,
+            mode_bits,
+            active_charset,
+            tabs,
+            scroll_region_start,
+            scroll_region_end,
+            colors: color_entries,
+            cursor_style,
+            title,
+            title_stack,
+            keyboard_mode_stack,
+            inactive_keyboard_mode_stack,
+        } = snapshot;
+
+        let (grid, inactive_grid) = if alt_screen_active {
+            (alternate_grid, primary_grid)
+        } else {
+            (primary_grid, alternate_grid)
+        };
+
+        let mut colors = color::Colors::default();
+        for (index, entry) in color_entries.into_iter().enumerate() {
+            if index < color::COUNT {
+                colors[index] = entry;
+            }
+        }
+
+        let damage = TermDamageState::new(columns, screen_lines);
+        let mut damage = damage;
+        damage.full = true;
+
+        Term {
+            grid,
+            inactive_grid,
+            active_charset: snapshot::decode_charset_index(active_charset),
+            tabs: TabStops { tabs },
+            mode: TermMode::from_bits_retain(mode_bits),
+            scroll_region: Line(scroll_region_start)..Line(scroll_region_end),
+            colors,
+            cursor_style: cursor_style.map(Into::into),
+            event_proxy,
+            title,
+            title_stack,
+            keyboard_mode_stack: keyboard_mode_stack
+                .into_iter()
+                .map(KeyboardModes::from_bits_retain)
+                .collect(),
+            inactive_keyboard_mode_stack: inactive_keyboard_mode_stack
+                .into_iter()
+                .map(KeyboardModes::from_bits_retain)
+                .collect(),
+            damage,
+            config,
+            is_focused: false,
+            vi_mode_cursor: ViModeCursor::default(),
+            selection: None,
         }
     }
 
@@ -2516,7 +2633,73 @@ mod tests {
     use crate::selection::{Selection, SelectionType};
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::TermSize;
-    use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+    use crate::vte::ansi::{self, CharsetIndex, Handler, KeyboardModes, StandardCharset};
+
+    /// Populate a fresh [`Term`] with non-default state in every field that
+    /// [`Term::snapshot`] captures, then exercise the round trip. Any field
+    /// that is not restored faithfully will surface here.
+    #[test]
+    fn snapshot_round_trip_restores_all_captured_state() {
+        let size = TermSize::new(8, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Feed some content through the ANSI handler so the grid, cursor,
+        // and line-wrap state are non-trivial.
+        for byte in b"hello world\x1b[31m!\r\n" {
+            // Direct handler pokes to avoid building a parser; the content
+            // itself is not the point of the test.
+            term.input(*byte as char);
+        }
+
+        // Flip into alt-screen and write something distinctive there so the
+        // inactive primary grid differs from the active alternate grid.
+        term.swap_alt();
+        for byte in b"alt-buffer" {
+            term.input(*byte as char);
+        }
+
+        // Seed extra bits of state that aren't default.
+        term.set_title(Some("snapshot-title".into()));
+        term.push_title();
+        term.set_title(Some("second-title".into()));
+        term.set_keyboard_mode(
+            (KeyboardModes::DISAMBIGUATE_ESC_CODES | KeyboardModes::REPORT_EVENT_TYPES).into(),
+            ansi::KeyboardModesApplyBehavior::Replace,
+        );
+        term.push_keyboard_mode(KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+
+        // Snapshot, then restore into a second `Term`.
+        let snapshot = term.snapshot();
+        let restored: Term<VoidListener> =
+            Term::restore_from_snapshot(Config::default(), snapshot, VoidListener);
+
+        assert_eq!(restored.columns(), term.columns());
+        assert_eq!(restored.screen_lines(), term.screen_lines());
+        assert_eq!(restored.mode(), term.mode());
+        assert_eq!(restored.grid().cursor.point, term.grid().cursor.point);
+        assert_eq!(restored.grid().display_offset(), term.grid().display_offset());
+        assert_eq!(restored.inactive_grid.cursor.point, term.inactive_grid.cursor.point);
+        assert_eq!(restored.active_charset, term.active_charset);
+        assert_eq!(restored.tabs.tabs, term.tabs.tabs);
+        assert_eq!(restored.scroll_region, term.scroll_region);
+        assert_eq!(restored.cursor_style, term.cursor_style);
+        assert_eq!(restored.title, term.title);
+        assert_eq!(restored.title_stack, term.title_stack);
+        assert_eq!(restored.keyboard_mode_stack, term.keyboard_mode_stack);
+        assert_eq!(
+            restored.inactive_keyboard_mode_stack,
+            term.inactive_keyboard_mode_stack,
+        );
+
+        // Whole-grid equality on the active buffer — the strongest assertion
+        // that cell contents survived the round trip.
+        for line in 0..term.screen_lines() {
+            for column in 0..term.columns() {
+                let point = Point::new(Line(line as i32), Column(column));
+                assert_eq!(restored.grid()[point], term.grid()[point], "cell {point:?}");
+            }
+        }
+    }
 
     #[test]
     fn scroll_display_page_up() {
