@@ -561,6 +561,55 @@ impl<T> Term<T> {
         }
     }
 
+    /// Overwrite the contents of a viewport row with `cells`. Cells past the
+    /// current column count are dropped; a shorter slice leaves the trailing
+    /// columns untouched. Intended for consumers that receive whole-row
+    /// updates from an out-of-process grid producer and need to apply them
+    /// verbatim without re-running a parser.
+    ///
+    /// Damages the full row regardless of which columns actually differ —
+    /// the producer already decided the whole row is dirty, and delta
+    /// consumers are expected to ship entire rows.
+    pub fn apply_row_update(&mut self, line: usize, cells: Vec<Cell>) {
+        if line >= self.screen_lines() {
+            return;
+        }
+        let columns = self.columns();
+        let row = &mut self.grid[Line(line as i32)];
+        for (column, cell) in cells.into_iter().take(columns).enumerate() {
+            row[Column(column)] = cell;
+        }
+        self.damage.damage_line(line, 0, columns.saturating_sub(1));
+    }
+
+    /// Assign the cursor position directly, bypassing [`TermMode::ORIGIN`].
+    /// Delta-stream producers emit absolute viewport coordinates already
+    /// adjusted for any active scroll region, so the built-in `Handler::goto`
+    /// semantics are not appropriate.
+    pub fn set_cursor_point(&mut self, point: Point) {
+        self.damage_cursor();
+        self.grid.cursor.point = point;
+        self.damage_cursor();
+    }
+
+    /// Replace [`Term::mode`] wholesale. Delta producers ship the full mode
+    /// bitfield when any mode bit changes, since flipping individual bits
+    /// (e.g. [`TermMode::ALT_SCREEN`], [`TermMode::INSERT`],
+    /// [`TermMode::ORIGIN`]) can invalidate the whole viewport's rendering.
+    /// Marks the grid fully damaged accordingly.
+    pub fn apply_mode_bits(&mut self, bits: TermMode) {
+        self.mode = bits;
+        self.mark_fully_damaged();
+    }
+
+    /// Set the grid's scrollback display offset to an absolute value. Used
+    /// by delta consumers that need to follow a remote grid's scroll position
+    /// rather than drive it via [`Scroll`]-relative operations.
+    pub fn set_display_offset(&mut self, offset: usize) {
+        self.grid.set_display_offset(offset);
+        self.mark_fully_damaged();
+    }
+
     /// Collect the information about the changes in the lines, which
     /// could be used to minimize the amount of drawing operations.
     ///
@@ -2699,6 +2748,135 @@ mod tests {
                 assert_eq!(restored.grid()[point], term.grid()[point], "cell {point:?}");
             }
         }
+    }
+
+    #[test]
+    fn apply_row_update_writes_cells_and_damages_row() {
+        let size = TermSize::new(6, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Discard the initial full-damage that a fresh `Term` carries.
+        let _ = term.damage();
+        term.reset_damage();
+
+        let cells: Vec<Cell> = "hello!"
+            .chars()
+            .map(|c| {
+                let mut cell = Cell::default();
+                cell.c = c;
+                cell
+            })
+            .collect();
+        term.apply_row_update(1, cells);
+
+        // Cells landed.
+        for (column, expected) in "hello!".chars().enumerate() {
+            let point = Point::new(Line(1), Column(column));
+            assert_eq!(term.grid()[point].c, expected);
+        }
+
+        // Damage covers the whole row even though we only wrote a prefix-length
+        // slice, matching the delta-producer contract. Inspect
+        // `damage.lines` directly so the implicit cursor-damage that
+        // `Term::damage()` adds on its way out does not confuse the
+        // assertion.
+        let row_damage = term.damage.lines[1];
+        assert_eq!(row_damage.left, 0);
+        assert_eq!(row_damage.right, 5);
+    }
+
+    #[test]
+    fn apply_row_update_truncates_oversized_input() {
+        let size = TermSize::new(4, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        let cells: Vec<Cell> = "abcdefgh"
+            .chars()
+            .map(|c| {
+                let mut cell = Cell::default();
+                cell.c = c;
+                cell
+            })
+            .collect();
+        term.apply_row_update(0, cells);
+
+        for (column, expected) in "abcd".chars().enumerate() {
+            assert_eq!(term.grid()[Point::new(Line(0), Column(column))].c, expected);
+        }
+    }
+
+    #[test]
+    fn apply_row_update_ignores_out_of_viewport_lines() {
+        let size = TermSize::new(4, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Does not panic and does not touch any in-viewport row.
+        term.apply_row_update(99, vec![Cell::default(); 4]);
+
+        for line in 0..term.screen_lines() {
+            for column in 0..term.columns() {
+                let point = Point::new(Line(line as i32), Column(column));
+                assert_eq!(term.grid()[point].c, ' ');
+            }
+        }
+    }
+
+    #[test]
+    fn set_cursor_point_bypasses_origin_mode() {
+        let size = TermSize::new(8, 6);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Constrain a scroll region and enable ORIGIN so `Handler::goto`
+        // would be relative to the scroll region. The setter must not.
+        term.set_scrolling_region(3, Some(5));
+        term.set_private_mode(ansi::PrivateMode::Named(ansi::NamedPrivateMode::Origin));
+        assert!(term.mode().contains(TermMode::ORIGIN));
+
+        term.set_cursor_point(Point::new(Line(0), Column(0)));
+        assert_eq!(term.grid().cursor.point, Point::new(Line(0), Column(0)));
+    }
+
+    #[test]
+    fn apply_mode_bits_replaces_mode_and_marks_fully_damaged() {
+        let size = TermSize::new(4, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        let _ = term.damage();
+        term.reset_damage();
+
+        let mut new_mode = *term.mode();
+        new_mode.insert(TermMode::INSERT);
+        new_mode.insert(TermMode::APP_CURSOR);
+        term.apply_mode_bits(new_mode);
+
+        assert!(term.mode().contains(TermMode::INSERT));
+        assert!(term.mode().contains(TermMode::APP_CURSOR));
+        assert!(matches!(term.damage(), TermDamage::Full));
+    }
+
+    #[test]
+    fn set_display_offset_clamps_to_history_size() {
+        let size = TermSize::new(3, 4);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        // Build five scrollback lines so display offset has something to
+        // scroll over.
+        for _ in 0..(term.screen_lines() + 5) {
+            term.newline();
+        }
+        assert_eq!(term.grid().display_offset(), 0);
+
+        term.set_display_offset(2);
+        assert_eq!(term.grid().display_offset(), 2);
+
+        // Overshooting history clamps to the maximum scroll position.
+        let history = term.grid().history_size();
+        term.set_display_offset(history + 1000);
+        assert_eq!(term.grid().display_offset(), history);
+
+        // And marks full damage — the whole viewport shifts when the display
+        // offset changes.
+        assert!(matches!(term.damage(), TermDamage::Full));
     }
 
     #[test]

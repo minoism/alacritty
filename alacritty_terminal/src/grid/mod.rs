@@ -433,6 +433,17 @@ impl<T> Grid<T> {
         self.display_offset
     }
 
+    /// Set the display offset to an absolute value, clamped to the current
+    /// history size. Unlike [`scroll_display`], which takes a relative
+    /// [`Scroll`] operation, this is used by delta-stream consumers that
+    /// need to mirror another grid's scroll position wholesale.
+    ///
+    /// [`scroll_display`]: Self::scroll_display
+    #[inline]
+    pub fn set_display_offset(&mut self, offset: usize) {
+        self.display_offset = min(offset, self.history_size());
+    }
+
     #[inline]
     pub fn cursor_cell(&mut self) -> &mut T {
         let point = self.cursor.point;
